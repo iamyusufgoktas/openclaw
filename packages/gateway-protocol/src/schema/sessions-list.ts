@@ -17,6 +17,12 @@ export const SESSION_LIST_SOURCES = [
 ] as const;
 
 export const SessionsListParamsSchema = closedObject({
+  /**
+   * Diagnostic label. With a `search` that can match run states, agent ids or models,
+   * `command-palette` returns one page in list order and no owner facet; `totalCount` and
+   * `hasMore` then only say whether more rows match. Title-only searches, other searches, and
+   * requests that also set an ordering, owner, activity or aggregate option keep exact results.
+   */
   source: Type.Optional(Type.Enum(SESSION_LIST_SOURCES)),
   ifRowsRevision: Type.Optional(Type.String({ maxLength: 64 })),
   rowMode: Type.Optional(stringLiteralUnion(["compact", "dashboard", "sidebar"])),

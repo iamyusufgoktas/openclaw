@@ -38,6 +38,7 @@ import {
   filterSessionEntries,
   addAgentActivity,
   resolveIndexedSessionListProfile,
+  sessionListSearchRowIdentity,
   type SessionEntrySelection,
   type SessionListFilterParams,
   type SessionListFilteredEntries,
@@ -512,6 +513,7 @@ export function prepareSessionRowSelection(
     candidateSessionIdsOrKeys?: ReadonlySet<string>;
     candidateKeys?: ReadonlySet<string>;
     ignoreSharedPins?: boolean;
+    modelSearchMayMatch?: (search: string) => boolean;
   },
 ) {
   const { cfg, modelCatalog, scope, rowContext: residentContext } = projection.state;
@@ -629,7 +631,8 @@ export function prepareSessionRowSelection(
         (runtimeResolution ??= createSessionRuntimeResolution(cfg)),
       );
     },
-    modelSearchMayMatch: (search: string) => projection.modelSearchMayMatch(search),
+    modelSearchMayMatch:
+      prepared?.modelSearchMayMatch ?? ((search: string) => projection.modelSearchMayMatch(search)),
   };
 }
 
@@ -675,6 +678,7 @@ export function prepareProjectedSessionList(params: {
   personalPins?: ReadonlyMap<string, number> | null;
   visibility?: WeakMap<object, boolean>;
   pageOnly?: boolean;
+  modelSearchMayMatch?: (search: string) => boolean;
 }) {
   const { projection, opts, key: exactKey, context, client, now } = params;
   if (params.searchIdentities && params.searchIdentities.cfg !== projection.state.cfg) {
@@ -706,6 +710,7 @@ export function prepareProjectedSessionList(params: {
     metadataPrepared: params.metadataPrepared,
     ordered: true,
     ignoreSharedPins,
+    modelSearchMayMatch: params.modelSearchMayMatch,
     candidateSessionIdsOrKeys: opts.activeOnly
       ? presentation.workingCandidateSessionIdsOrKeys()
       : undefined,
@@ -853,6 +858,31 @@ export function prepareProjectedSessionList(params: {
   };
 }
 
+// Options that only scope or present rows; anything else (order, aggregates, owners) needs every match.
+const PALETTE_PAGE_ONLY_OPTIONS = new Set<string>([
+  "source",
+  "ifRowsRevision",
+  "rowMode",
+  "limit",
+  "offset",
+  "search",
+  "searchTitlesOnly",
+  "archived",
+  "agentId",
+  "configuredAgentsOnly",
+  "includeGlobal",
+  "includeUnknown",
+  "excludeSubagents",
+  "excludeSubagentKeys",
+  "excludeCron",
+  "excludeCronKeys",
+  "excludeSystem",
+  "excludeDock",
+  "includeDerivedTitles",
+  "includeLastMessage",
+  "includeActivitySummary",
+] satisfies (keyof SessionsListParams)[]);
+
 export async function listProjectedSessions(params: {
   projection: SessionRowProjection;
   opts: SessionsListParams;
@@ -866,7 +896,16 @@ export async function listProjectedSessions(params: {
 }): Promise<SessionsListResult> {
   const { projection, opts, key: exactKey, context, client, diagnostics } = params;
   const search = opts.search?.trim();
-  const pageOnly =
+  // Palette searches that only scope or present rows may walk rows in list order and stop once
+  // the page is full, skipping the owner facet; totalCount/hasMore then only say whether more
+  // rows exist. Agent-tool search pages always walk that way.
+  const palettePageOnly =
+    Boolean(search) &&
+    opts.source === "command-palette" &&
+    Object.entries(opts).every(
+      ([option, value]) => value === undefined || PALETTE_PAGE_ONLY_OPTIONS.has(option),
+    );
+  const toolPageOnly =
     Boolean(search) && !params.acceptsSerializedJson && sessionToolListPages.has(opts);
   const metadataOnly = !search && opts.hasBoard === undefined;
   const selectionPreparation = {
@@ -911,6 +950,26 @@ export async function listProjectedSessions(params: {
       try {
         diagnostics?.mark("storeLoad");
         const now = Date.now();
+        // One vocabulary decision per term per synchronous pass, shared by the identity check and
+        // every partition walk; a resumed pass asks the projection again.
+        const modelSearchMatches = new Map<string, boolean>();
+        const modelSearchMayMatch = (term: string) => {
+          let match = modelSearchMatches.get(term);
+          if (match === undefined) {
+            match = projection.modelSearchMayMatch(term);
+            modelSearchMatches.set(term, match);
+          }
+          return match;
+        };
+        // A title search or a search whose matches depend only on rows reuses the cached
+        // selection, which beats walking for rare matches; only the others walk one page.
+        const searchIdentity =
+          search && !opts.searchTitlesOnly
+            ? sessionListSearchRowIdentity(opts, searchIdentities?.names, modelSearchMayMatch)
+            : undefined;
+        const pageOnly =
+          toolPageOnly ||
+          (palettePageOnly && !opts.searchTitlesOnly && searchIdentity === undefined);
         const list = prepareProjectedSessionList({
           projection,
           opts,
@@ -922,6 +981,7 @@ export async function listProjectedSessions(params: {
           personalPins: params.personalPins,
           metadataPrepared: true,
           pageOnly,
+          modelSearchMayMatch,
         });
         const { presentation, prepared, filters, ownerRunningCounts } = list;
         diagnostics?.mark("filterSetup");
@@ -947,6 +1007,7 @@ export async function listProjectedSessions(params: {
                   ? filters.profileIndex?.activityFacetRevision
                   : undefined,
                 prepared.readPartitions !== undefined,
+                searchIdentity,
               )
             : select();
         return {
